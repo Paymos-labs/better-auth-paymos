@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to `@paymos/better-auth` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-19
+
+### Added
+
+- Better Auth v1.x server plugin `paymos(options)` registering:
+  - `POST /paymos/invoices` (authenticated via `sessionMiddleware` or configurable `authorize` hook; binds `client_id` to `session.user.id`; enforces strict 8-field `CreateInvoiceRequest` allowlist)
+  - `GET /paymos/invoices/:id` (authenticated; fetches via `GET /v1/invoices/{id}`, enforces fail-closed ownership rejecting foreign and unowned invoices unless `allowCrossUserInvoiceAccess: true` or `{ allowed: true, allowCrossUser: true }` from `authorize`, and validates Hosted Checkout `payment_url` against `https://checkout.paymos.io/invoice/{id}` and `https://pay.paymos.io/i/{id}`)
+  - `POST /paymos/invoices/:id/cancel` (authenticated; requires `reason` 1..500 characters, enforces fail-closed ownership before upstream cancellation unless cross-user access is explicitly allowed, and sends `{"reason": "..."}`)
+  - `POST /paymos/webhook` (public; bounded `<= 1 MiB` raw body, constant-time `X-Webhook-Signature` verification with dual-secret rotation and `0..86400s` replay tolerance, typed event hooks, RFC 9457 `ProblemDetails`)
+- Browser-safe Better Auth client plugin `paymosClient()` exported from both `@paymos/better-auth` and `@paymos/better-auth/client`.
+- Standalone zero-dependency helpers: `PaymosApiClient`, `signPaymosRequest`, `verifyPaymosWebhook`, `validateCheckoutUrl`, `redactPaymosSecrets`, `PaymosProblemDetails`, and `PAYMOS_CATALOG`.
+- Full 20/20 Paymos SDK conformance vector coverage, security test suite, and live Better Auth v1.x runtime integration tests.
+- Community Plugins catalog submission snippet in `registry-entry/community-plugin-snippet.ts`.

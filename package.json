@@ -1,0 +1,80 @@
+{
+  "name": "@paymos/better-auth",
+  "version": "1.0.0",
+  "description": "Zero-runtime-dependency Better Auth plugin for Paymos custodial crypto payments (USDT, USDC, USD1, DAI, and gold-backed XAUT) with authenticated invoice endpoints, constant-time X-Webhook-Signature verification, RFC 9457 ProblemDetails, and typed client plugin.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "homepage": "https://paymos.io/docs/server-sdks",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Paymos-labs/better-auth-paymos.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/better-auth-paymos/issues"
+  },
+  "keywords": [
+    "better-auth",
+    "better-auth-plugin",
+    "paymos",
+    "payments",
+    "crypto-payments",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "xaut",
+    "webhooks",
+    "hmac",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js",
+      "default": "./dist/client.js"
+    },
+    "./webhooks": {
+      "types": "./dist/webhooks.d.ts",
+      "import": "./dist/webhooks.js",
+      "default": "./dist/webhooks.js"
+    },
+    "./catalog": {
+      "types": "./dist/catalog.d.ts",
+      "import": "./dist/catalog.js",
+      "default": "./dist/catalog.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "better-auth": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "better-auth": "^1.7.31",
+    "typescript": "^5.8.2"
+  }
+}
