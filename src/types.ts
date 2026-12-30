@@ -321,6 +321,17 @@ export type PaymosAuthorizeHook = (
   context: PaymosAuthorizeContext,
 ) => PaymosAuthorizeDecision | Promise<PaymosAuthorizeDecision>;
 
+export interface PaymosResolveInvoiceContext {
+  readonly session: BetterAuthSessionPayload | null;
+  readonly input: Record<string, unknown>;
+  readonly request?: Request | undefined;
+  readonly headers?: Headers | undefined;
+}
+
+export type PaymosResolveInvoiceHook = (
+  context: PaymosResolveInvoiceContext,
+) => CreateInvoiceEndpointInput | Promise<CreateInvoiceEndpointInput>;
+
 export interface PaymosWebhookHookContext {
   readonly request?: Request | undefined;
   readonly headers?: Headers | undefined;

@@ -213,6 +213,8 @@ export type {
   PaymosAuthorizeContext,
   PaymosAuthorizeDecision,
   PaymosAuthorizeHook,
+  PaymosResolveInvoiceContext,
+  PaymosResolveInvoiceHook,
   PaymosBalance,
   PaymosInvoice,
   PaymosInvoiceListItem,

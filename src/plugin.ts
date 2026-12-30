@@ -27,6 +27,7 @@ import {
 import { encodePathSegment } from "./signing.js";
 import {
   createProblemDetails,
+  hasUnsafeOwnKeys,
   JsonNestingDepthError,
   PaymosApiError,
   PaymosConfigurationError,
@@ -43,6 +44,7 @@ import type {
   PaymosAuthorizeContext,
   PaymosAuthorizeHook,
   PaymosInvoice,
+  PaymosResolveInvoiceHook,
   PaymosWebhookAckResponse,
   PaymosWebhookEvent,
   PaymosWebhookEventHandler,
@@ -62,6 +64,8 @@ export interface PaymosPluginOptions {
   readonly client?: PaymosApiClient | undefined;
   /** Optional default `prj_*` project ID used when `project_id` is omitted on `POST /paymos/invoices`. */
   readonly defaultProjectId?: string | undefined;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  readonly environment?: string | undefined;
   /** Primary Paymos `whsec_*` webhook signing secret (or array of up to 8 active secrets). */
   readonly webhookSecret?: string | readonly string[] | undefined;
   /** Optional previous `whsec_*` secret for zero-downtime secret rotation. */
@@ -99,6 +103,8 @@ export interface PaymosPluginOptions {
   readonly requireSession?: boolean | undefined;
   /** Optional authorization hook evaluated on invoice endpoints (`create_invoice`, `get_invoice`, `cancel_invoice`). */
   readonly authorize?: PaymosAuthorizeHook | undefined;
+  readonly resolveInvoice?: PaymosResolveInvoiceHook | undefined;
+  readonly allowOpenAmounts?: boolean | undefined;
   /**
    * When `false` (default), `POST /paymos/invoices` binds `client_id` to `session.user.id` and rejects
    * any caller-supplied `client_id` that does not match `session.user.id`.
@@ -136,6 +142,93 @@ export interface PaymosPluginOptions {
 }
 
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+type PaymosWebhookEnvironment = "live" | "test";
+
+function classifyWebhookSecretPrefix(secret: unknown): PaymosWebhookEnvironment | null {
+  if (typeof secret !== "string") {
+    return null;
+  }
+  const trimmed = secret.trim();
+  if (/^whsec_live_/i.test(trimmed)) {
+    return "live";
+  }
+  if (/^whsec_test_/i.test(trimmed)) {
+    return "test";
+  }
+  return null;
+}
+
+function parseExplicitPluginEnvironment(
+  rawValue: unknown,
+): { readonly present: boolean; readonly value: PaymosWebhookEnvironment | null } {
+  if (rawValue === undefined || rawValue === null) {
+    return { present: false, value: null };
+  }
+  if (typeof rawValue !== "string") {
+    return { present: true, value: null };
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === "") {
+    return { present: false, value: null };
+  }
+  if (normalized === "live" || normalized === "production" || normalized === "prod") {
+    return { present: true, value: "live" };
+  }
+  if (normalized === "test" || normalized === "sandbox") {
+    return { present: true, value: "test" };
+  }
+  return { present: true, value: null };
+}
+
+function resolvePluginWebhookEnvironment(
+  options: PaymosPluginOptions,
+  apiClient: PaymosApiClient | null,
+): PaymosWebhookEnvironment | null {
+  const parsedEnv = parseExplicitPluginEnvironment(options.environment);
+  if (parsedEnv.present && parsedEnv.value === null) {
+    throw new PaymosConfigurationError(
+      'paymos() environment must be "production"/"live" or "sandbox"/"test".',
+    );
+  }
+
+  const detected = new Set<PaymosWebhookEnvironment>();
+  if (parsedEnv.value !== null) {
+    detected.add(parsedEnv.value);
+  }
+  if (apiClient) {
+    detected.add(apiClient.keyEnvironment);
+  }
+
+  const allSecrets: unknown[] = [];
+  if (Array.isArray(options.webhookSecret)) {
+    allSecrets.push(...options.webhookSecret);
+  } else if (options.webhookSecret !== undefined) {
+    allSecrets.push(options.webhookSecret);
+  }
+  if (options.previousWebhookSecret !== undefined) {
+    allSecrets.push(options.previousWebhookSecret);
+  }
+
+  let firstSecretEnv: PaymosWebhookEnvironment | null = null;
+  for (const secret of allSecrets) {
+    const env = classifyWebhookSecretPrefix(secret);
+    if (env !== null) {
+      if (firstSecretEnv === null) {
+        firstSecretEnv = env;
+      }
+      detected.add(env);
+    }
+  }
+
+  if (detected.has("live") && detected.has("test")) {
+    throw new PaymosConfigurationError(
+      "Paymos webhook signing secret prefix (whsec_live_*/whsec_test_*) conflicts with the configured Paymos API key or environment.",
+    );
+  }
+
+  return parsedEnv.value ?? apiClient?.keyEnvironment ?? firstSecretEnv ?? null;
+}
 
 type ReadIncomingBodyResult =
   | { readonly ok: true; readonly bytes: Buffer }
@@ -831,6 +924,9 @@ export function paymos(options: PaymosPluginOptions): BetterAuthPlugin {
       "Setting requireSession: false requires an explicit authorize hook (fail-closed).",
     );
   }
+  if (options.resolveInvoice !== undefined && typeof options.resolveInvoice !== "function") {
+    throw new PaymosConfigurationError("resolveInvoice must be a function when provided.");
+  }
 
   const defaultProjectId =
     options.defaultProjectId !== undefined
@@ -916,6 +1012,8 @@ export function paymos(options: PaymosPluginOptions): BetterAuthPlugin {
     );
   }
 
+  const expectedWebhookEnvironment = resolvePluginWebhookEnvironment(options, apiClient);
+
   const clock = options.clock ?? Date.now;
   const authMiddlewareList = requireSession ? [sessionMiddleware] : [];
 
@@ -949,30 +1047,116 @@ export function paymos(options: PaymosPluginOptions): BetterAuthPlugin {
         return readBody.response;
       }
 
-      let validated: CreateInvoiceRequest;
-      try {
-        validated = validateCreateInvoiceRequest(readBody.value, { defaultProjectId });
-      } catch (err) {
-        return mapErrorToProblemResponse(err);
-      }
-
-      const authz = await evaluateAuthorization(options, {
-        action: "create_invoice",
-        session,
-        request: ctx.request,
-        headers: ctx.headers,
-        input: validated as unknown as Record<string, unknown>,
-      });
-      if (!authz.ok) {
-        return authz.response;
-      }
-
-      if (!apiClient) {
+      if (readBody.value === null || typeof readBody.value !== "object" || Array.isArray(readBody.value)) {
         return buildStaticProblemResponse(
-          500,
-          "paymos_not_configured",
-          "Internal Server Error",
-          "Paymos API credentials are not configured on the server plugin.",
+          400,
+          "validation_failed",
+          "Bad Request",
+          "Request validation failed.",
+        );
+      }
+      if (hasUnsafeOwnKeys(readBody.value)) {
+        return buildStaticProblemResponse(
+          400,
+          "unsafe_json_payload",
+          "Bad Request",
+          "Request body contains forbidden object keys.",
+        );
+      }
+      const rawInput = readBody.value as Record<string, unknown>;
+
+      let validated: CreateInvoiceRequest;
+      let authz:
+        | {
+            readonly ok: true;
+            readonly clientId?: string | undefined;
+            readonly allowCrossUser?: boolean | undefined;
+          }
+        | { readonly ok: false; readonly response: Response };
+
+      if (typeof options.resolveInvoice === "function") {
+        authz = await evaluateAuthorization(options, {
+          action: "create_invoice",
+          session,
+          request: ctx.request,
+          headers: ctx.headers,
+          input: rawInput,
+        });
+        if (!authz.ok) {
+          return authz.response;
+        }
+        if (!apiClient) {
+          return buildStaticProblemResponse(
+            500,
+            "paymos_not_configured",
+            "Internal Server Error",
+            "Paymos API credentials are not configured on the server plugin.",
+          );
+        }
+        let resolvedInput: unknown;
+        try {
+          resolvedInput = await options.resolveInvoice({
+            session,
+            input: rawInput,
+            request: ctx.request,
+            headers: ctx.headers,
+          });
+        } catch (err) {
+          if (err instanceof PaymosValidationError) {
+            return mapErrorToProblemResponse(err);
+          }
+          return buildStaticProblemResponse(
+            403,
+            "forbidden",
+            "Forbidden",
+            "Unable to resolve invoice for this request.",
+          );
+        }
+        try {
+          validated = validateCreateInvoiceRequest(resolvedInput, { defaultProjectId });
+        } catch (err) {
+          return mapErrorToProblemResponse(err);
+        }
+      } else if (options.allowOpenAmounts === true) {
+        try {
+          validated = validateCreateInvoiceRequest(rawInput, { defaultProjectId });
+        } catch (err) {
+          return mapErrorToProblemResponse(err);
+        }
+        authz = await evaluateAuthorization(options, {
+          action: "create_invoice",
+          session,
+          request: ctx.request,
+          headers: ctx.headers,
+          input: validated as unknown as Record<string, unknown>,
+        });
+        if (!authz.ok) {
+          return authz.response;
+        }
+        if (!apiClient) {
+          return buildStaticProblemResponse(
+            500,
+            "paymos_not_configured",
+            "Internal Server Error",
+            "Paymos API credentials are not configured on the server plugin.",
+          );
+        }
+      } else {
+        authz = await evaluateAuthorization(options, {
+          action: "create_invoice",
+          session,
+          request: ctx.request,
+          headers: ctx.headers,
+          input: rawInput,
+        });
+        if (!authz.ok) {
+          return authz.response;
+        }
+        return buildStaticProblemResponse(
+          403,
+          "open_amount_not_allowed",
+          "Forbidden",
+          "Browser-supplied invoice amounts are disabled. Configure resolveInvoice on the server plugin or set allowOpenAmounts: true for open-amount payments.",
         );
       }
 
@@ -1256,6 +1440,28 @@ export function paymos(options: PaymosPluginOptions): BetterAuthPlugin {
       }
 
       const event: PaymosWebhookEvent = outcome.event;
+      if (expectedWebhookEnvironment !== null) {
+        const eventData =
+          event.data !== null && typeof event.data === "object" && !Array.isArray(event.data)
+            ? (event.data as Record<string, unknown>)
+            : null;
+        const expectedIsTest = expectedWebhookEnvironment === "test";
+        if (
+          !eventData ||
+          !Object.prototype.hasOwnProperty.call(eventData, "is_test") ||
+          typeof eventData.is_test !== "boolean" ||
+          eventData.is_test !== expectedIsTest
+        ) {
+          options.onWebhookError?.({ code: "environment_mismatch", status: 403 });
+          return buildStaticProblemResponse(
+            403,
+            "environment_mismatch",
+            "Forbidden",
+            "Webhook event environment (data.is_test) does not match the configured Paymos environment.",
+          );
+        }
+      }
+
       const hookContext: PaymosWebhookHookContext = Object.freeze({
         request,
         headers: request.headers,

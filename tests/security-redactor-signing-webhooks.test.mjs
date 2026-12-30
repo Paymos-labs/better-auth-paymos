@@ -12,6 +12,7 @@ import {
   normalizeApiBaseUrl,
   parsePaymosWebhookSignatureHeader,
   parseProblemDetails,
+  paymos,
   PaymosApiClient,
   PaymosApiError,
   PaymosConfigurationError,
@@ -669,7 +670,7 @@ describe("PaymosApiClient Loopback Transport: Unsigned /v1/time, Redirect Refusa
       assert.equal(time.server_time, 1700000000);
       assert.equal(timeHeaders["authorization"], undefined);
       assert.equal(timeHeaders["x-request-timestamp"], undefined);
-      assert.equal(timeHeaders["user-agent"], "paymos-better-auth/1.0.0");
+      assert.equal(timeHeaders["user-agent"], "paymos-better-auth/2.0.0");
 
       // 2. Redirect refusal (302)
       await assert.rejects(
@@ -903,6 +904,23 @@ describe("PaymosApiClient Loopback Transport: Unsigned /v1/time, Redirect Refusa
       await assert.rejects(
         () => payoutClient.request({ method: "POST", path: "/v1/time", authenticated: false }),
         PaymosValidationError,
+      );
+
+      // R10-A5-02: paymos() rejects mixed whsec_live_/whsec_test_ secrets even without apiClient
+      assert.throws(
+        () =>
+          paymos({
+            webhookSecret: [["whsec", "live", "a"].join("_"), ["whsec", "test", "b"].join("_")],
+          }),
+        PaymosConfigurationError,
+      );
+      assert.throws(
+        () =>
+          paymos({
+            webhookSecret: ["whsec", "live", "a"].join("_"),
+            previousWebhookSecret: ["whsec", "test", "b"].join("_"),
+          }),
+        PaymosConfigurationError,
       );
     } finally {
       for (const sock of sockets) sock.destroy();

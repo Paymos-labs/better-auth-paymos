@@ -10,6 +10,7 @@ import {
   paymos,
   paymosClient,
   PaymosConfigurationError,
+  PaymosValidationError,
   PROBLEM_JSON_HEADERS,
   signPaymosRequest,
 } from "../dist/index.js";
@@ -285,6 +286,7 @@ describe("Better Auth v1.x Real Runtime Integration (@paymos/better-auth)", () =
           apiKey,
           apiSecret,
           defaultProjectId: "prj_store",
+          allowOpenAmounts: true,
           webhookSecret,
           previousWebhookSecret,
           baseUrl: `http://127.0.0.1:${paymosAddr.port}`,
@@ -811,6 +813,7 @@ describe("Better Auth v1.x Real Runtime Integration (@paymos/better-auth)", () =
           apiSecret,
           baseUrl: `http://127.0.0.1:${paymosAddr.port}`,
           allowLoopbackHttp: true,
+          allowOpenAmounts: true,
           requireSession: false,
           authorize: ({ headers }) => {
             const tenant = headers?.get("x-internal-tenant");
@@ -940,5 +943,314 @@ describe("Better Auth v1.x Real Runtime Integration (@paymos/better-auth)", () =
 
     assert.throws(() => actions.paymos.getInvoice("../evil"), TypeError);
     assert.throws(() => actions.paymos.getInvoice(["inv", "pk", "live", "secret1"].join("_")), TypeError);
+  });
+
+  it("fails closed on POST /paymos/invoices by default and enforces server-side pricing via resolveInvoice", async () => {
+    assert.throws(
+      () =>
+        paymos({
+          apiKey: "pk_test_key",
+          apiSecret: "sk_test_secret",
+          resolveInvoice: /** @type {any} */ ("not-a-function"),
+        }),
+      PaymosConfigurationError,
+    );
+
+    const apiKey = "pk_test_price_lock";
+    const apiSecret = "sk_test_price_lock";
+    const mockPaymos = createMockPaymosServer({ apiKey, apiSecret });
+    await new Promise((resolve) => mockPaymos.server.listen(0, "127.0.0.1", resolve));
+    const paymosAddr = mockPaymos.server.address();
+    assert.ok(paymosAddr && typeof paymosAddr === "object");
+
+    const defaultDb = { user: [], session: [], account: [], verification: [] };
+    let defaultAuth;
+    const defaultServer = http.createServer((req, res) => toNodeHandler(defaultAuth)(req, res));
+    await new Promise((resolve) => defaultServer.listen(0, "127.0.0.1", resolve));
+    const defaultAddr = defaultServer.address();
+    assert.ok(defaultAddr && typeof defaultAddr === "object");
+    const defaultBaseUrl = `http://127.0.0.1:${defaultAddr.port}`;
+
+    defaultAuth = betterAuth({
+      baseURL: defaultBaseUrl,
+      secret: "test_better_auth_secret_for_default_closed_pricing_32chars",
+      database: memoryAdapter(defaultDb),
+      emailAndPassword: { enabled: true },
+      trustedOrigins: [defaultBaseUrl],
+      plugins: [
+        paymos({
+          apiKey,
+          apiSecret,
+          defaultProjectId: "prj_store",
+          baseUrl: `http://127.0.0.1:${paymosAddr.port}`,
+          allowLoopbackHttp: true,
+        }),
+      ],
+    });
+
+    const resolvedDb = { user: [], session: [], account: [], verification: [] };
+    let resolvedAuth;
+    const resolvedServer = http.createServer((req, res) => toNodeHandler(resolvedAuth)(req, res));
+    await new Promise((resolve) => resolvedServer.listen(0, "127.0.0.1", resolve));
+    const resolvedAddr = resolvedServer.address();
+    assert.ok(resolvedAddr && typeof resolvedAddr === "object");
+    const resolvedBaseUrl = `http://127.0.0.1:${resolvedAddr.port}`;
+
+    const PLANS = {
+      pro_monthly: { title: "Pro Monthly", amount: "49.99", currency: "USD" },
+    };
+
+    resolvedAuth = betterAuth({
+      baseURL: resolvedBaseUrl,
+      secret: "test_better_auth_secret_for_resolved_server_pricing_32ch",
+      database: memoryAdapter(resolvedDb),
+      emailAndPassword: { enabled: true },
+      trustedOrigins: [resolvedBaseUrl],
+      plugins: [
+        paymos({
+          apiKey,
+          apiSecret,
+          defaultProjectId: "prj_store",
+          baseUrl: `http://127.0.0.1:${paymosAddr.port}`,
+          allowLoopbackHttp: true,
+          resolveInvoice: ({ session, input }) => {
+            if (input.planId === "boom") {
+              throw new Error("internal_db_password_leak");
+            }
+            const plan = PLANS[String(input.planId)];
+            if (!plan) {
+              throw new PaymosValidationError("Unknown plan.", { code: "validation_failed", field: "planId" });
+            }
+            return {
+              amount: plan.amount,
+              currency: plan.currency,
+              external_order_id: `order_${session?.user.id}_1`,
+              products: [{ title: plan.title, quantity: 1, unit_amount: plan.amount }],
+            };
+          },
+        }),
+      ],
+    });
+
+    try {
+      const signUpDefault = await fetch(`${defaultBaseUrl}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: defaultBaseUrl },
+        body: JSON.stringify({
+          email: "closed@example.com",
+          password: "Password123!Strong",
+          name: "Closed User",
+        }),
+      });
+      assert.equal(signUpDefault.status, 200);
+      const closedCookie = extractCookiePair(signUpDefault);
+
+      const blockedRes = await fetch(`${defaultBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: closedCookie,
+          Origin: defaultBaseUrl,
+        },
+        body: JSON.stringify({
+          amount: "1.00",
+          currency: "USD",
+          external_order_id: "ord_tampered",
+        }),
+      });
+      assert.equal(blockedRes.status, 403);
+      assert.equal(blockedRes.headers.get("content-type"), "application/problem+json; charset=utf-8");
+      const blockedProblem = await blockedRes.json();
+      assert.equal(blockedProblem.code, "open_amount_not_allowed");
+      assert.equal(mockPaymos.capturedRequests.length, 0);
+
+      const signUpResolved = await fetch(`${resolvedBaseUrl}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: resolvedBaseUrl },
+        body: JSON.stringify({
+          email: "buyer@example.com",
+          password: "Password123!Strong",
+          name: "Buyer",
+        }),
+      });
+      assert.equal(signUpResolved.status, 200);
+      const buyerCookie = extractCookiePair(signUpResolved);
+      const buyerUserId = (await signUpResolved.json()).user.id;
+
+      const tamperedRes = await fetch(`${resolvedBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: buyerCookie,
+          Origin: resolvedBaseUrl,
+        },
+        body: JSON.stringify({
+          planId: "pro_monthly",
+          amount: "1.00",
+          currency: "USD",
+          external_order_id: "attacker_order_override",
+        }),
+      });
+      assert.equal(tamperedRes.status, 201);
+      const createdInvoice = await tamperedRes.json();
+      assert.equal(createdInvoice.order.amount, "49.99");
+      assert.equal(createdInvoice.order.currency, "USD");
+      assert.equal(createdInvoice.order.external_id, `order_${buyerUserId}_1`);
+      assert.equal(createdInvoice.order.client_id, buyerUserId);
+
+      const unknownPlanRes = await fetch(`${resolvedBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: buyerCookie,
+          Origin: resolvedBaseUrl,
+        },
+        body: JSON.stringify({ planId: "missing" }),
+      });
+      assert.equal(unknownPlanRes.status, 400);
+      assert.equal(unknownPlanRes.headers.get("content-type"), "application/problem+json; charset=utf-8");
+
+      const resolverErrRes = await fetch(`${resolvedBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: buyerCookie,
+          Origin: resolvedBaseUrl,
+        },
+        body: JSON.stringify({ planId: "boom" }),
+      });
+      assert.equal(resolverErrRes.status, 403);
+      const errText = await resolverErrRes.text();
+      assert.ok(!errText.includes("internal_db_password_leak"));
+    } finally {
+      await new Promise((resolve) => defaultServer.close(resolve));
+      await new Promise((resolve) => resolvedServer.close(resolve));
+      await new Promise((resolve) => mockPaymos.server.close(resolve));
+    }
+  });
+
+  it("enforces whsec_live_/whsec_test_ parity and strict boolean data.is_test before dispatching hooks (R10-A5-02)", async () => {
+    const liveKey = "pk_live_ba_env_1";
+    const liveApiSecret = ["sk", "live", "ba", "env", "1"].join("_");
+    const testKey = "pk_test_ba_env_1";
+    const testApiSecret = "sk_test_ba_env_1";
+    const liveWhsec = ["whsec", "live", "ba", "env", "1"].join("_");
+    const testWhsec = ["whsec", "test", "ba", "env", "1"].join("_");
+    const genericWhsec = ["whsec", "generic", "ba", "env", "1"].join("_");
+
+    // Static configuration parity failures throw PaymosConfigurationError immediately
+    assert.throws(
+      () => paymos({ apiKey: liveKey, apiSecret: liveApiSecret, webhookSecret: testWhsec }),
+      PaymosConfigurationError,
+    );
+    assert.throws(
+      () => paymos({ apiKey: testKey, apiSecret: testApiSecret, webhookSecret: liveWhsec }),
+      PaymosConfigurationError,
+    );
+    assert.throws(
+      () =>
+        paymos({
+          apiKey: liveKey,
+          apiSecret: liveApiSecret,
+          webhookSecret: [liveWhsec, testWhsec],
+        }),
+      PaymosConfigurationError,
+    );
+    assert.throws(
+      () =>
+        paymos({
+          apiKey: liveKey,
+          apiSecret: liveApiSecret,
+          webhookSecret: liveWhsec,
+          previousWebhookSecret: testWhsec,
+        }),
+      PaymosConfigurationError,
+    );
+    assert.throws(
+      () => paymos({ environment: "sandbox", webhookSecret: liveWhsec }),
+      PaymosConfigurationError,
+    );
+    assert.throws(
+      () => paymos({ environment: "staging", webhookSecret: genericWhsec }),
+      PaymosConfigurationError,
+    );
+
+    // Runtime strict boolean data.is_test parity on a live Better Auth instance
+    const hookCalls = [];
+    const webhookErrors = [];
+    const liveAuth = betterAuth({
+      baseURL: "http://127.0.0.1:49997",
+      secret: "test_better_auth_secret_for_env_parity_check_32chars_min",
+      database: memoryAdapter({ user: [], session: [], account: [], verification: [] }),
+      plugins: [
+        paymos({
+          apiKey: liveKey,
+          apiSecret: liveApiSecret,
+          webhookSecret: liveWhsec,
+          previousWebhookSecret: genericWhsec,
+          clock: () => 1700000000_000,
+          onInvoicePaid: () => {
+            hookCalls.push("onInvoicePaid");
+          },
+          onEvent: () => {
+            hookCalls.push("onEvent");
+          },
+          onWebhookError: (info) => {
+            webhookErrors.push(info);
+          },
+        }),
+      ],
+    });
+
+    const postWebhook = async (data, secret = liveWhsec) => {
+      const body = JSON.stringify({
+        event_id: "evt_ba_env_check",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: 1700000000,
+        data,
+      });
+      const sig = buildPaymosWebhookSignatureHeader({
+        secret,
+        timestamp: 1700000000,
+        rawBody: body,
+      });
+      return liveAuth.handler(
+        new Request("http://127.0.0.1:49997/api/auth/paymos/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": sig,
+          },
+          body,
+        }),
+      );
+    };
+
+    // Cross-env is_test: true, missing is_test, and non-boolean is_test -> HTTP 403 environment_mismatch before hooks
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_1" },
+      { invoice_id: "inv_1", is_test: "false" },
+      { invoice_id: "inv_1", is_test: 0 },
+      { invoice_id: "inv_1", is_test: null },
+    ]) {
+      const res = await postWebhook(badData);
+      assert.equal(res.status, 403);
+      assert.equal(res.headers.get("content-type"), "application/problem+json; charset=utf-8");
+      const problem = await res.json();
+      assert.equal(problem.code, "environment_mismatch");
+      assert.equal(problem.title, "Forbidden");
+    }
+    assert.equal(hookCalls.length, 0);
+    assert.equal(webhookErrors.length, 5);
+    assert.ok(webhookErrors.every((e) => e.code === "environment_mismatch" && e.status === 403));
+
+    // Valid live event (is_test: false) passes with both whsec_live_* and generic unprefixed previousWebhookSecret
+    const okLive = await postWebhook({ invoice_id: "inv_ok_1", is_test: false }, liveWhsec);
+    assert.equal(okLive.status, 200);
+    const okGeneric = await postWebhook({ invoice_id: "inv_ok_2", is_test: false }, genericWhsec);
+    assert.equal(okGeneric.status, 200);
+    assert.deepEqual(hookCalls, ["onInvoicePaid", "onEvent", "onInvoicePaid", "onEvent"]);
   });
 });

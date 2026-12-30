@@ -26,7 +26,7 @@ export interface PaymosClientFetchOptions {
 export interface PaymosClientActions {
   readonly paymos: {
     readonly createInvoice: (
-      input: CreateInvoiceEndpointInput,
+      input: CreateInvoiceEndpointInput | Record<string, unknown>,
       fetchOptions?: PaymosClientFetchOptions,
     ) => Promise<{ readonly data: PaymosInvoice | null; readonly error: unknown }>;
     readonly getInvoice: (

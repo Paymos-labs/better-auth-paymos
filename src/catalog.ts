@@ -5,7 +5,7 @@
  * Source of truth: Paymos Merchant API v1 contract (`https://api.paymos.io`).
  */
 
-export const PACKAGE_VERSION = "1.0.0" as const;
+export const PACKAGE_VERSION = "1.0.1" as const;
 
 /** Single shared Paymos Merchant API host for both Sandbox (`pk_test_*`/`rk_test_*`) and Production (`pk_live_*`/`rk_live_*`). */
 export const PAYMOS_API_BASE_URL = "https://api.paymos.io" as const;
@@ -328,6 +328,10 @@ export const PAYMOS_ERROR_CODES = Object.freeze({
   FORBIDDEN_CLIENT_ID: Object.freeze({
     code: "FORBIDDEN_CLIENT_ID",
     message: "client_id must match the authenticated user session.",
+  }),
+  OPEN_AMOUNT_NOT_ALLOWED: Object.freeze({
+    code: "OPEN_AMOUNT_NOT_ALLOWED",
+    message: "Browser-supplied invoice amounts are disabled unless resolveInvoice or allowOpenAmounts is configured.",
   }),
   VALIDATION_FAILED: Object.freeze({
     code: "VALIDATION_FAILED",

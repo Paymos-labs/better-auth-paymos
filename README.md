@@ -26,7 +26,11 @@ Requires **Node.js >= 20** and `better-auth` `^1.0.0`. `@paymos/better-auth` has
 
 ```ts
 import { betterAuth } from "better-auth";
-import { paymos } from "@paymos/better-auth";
+import { paymos, PaymosValidationError } from "@paymos/better-auth";
+
+const PLANS = {
+  pro_monthly: { title: "Pro Monthly", amount: "49.99", currency: "USD" },
+} as const;
 
 export const auth = betterAuth({
   database: /* your Better Auth adapter */,
@@ -37,8 +41,21 @@ export const auth = betterAuth({
       defaultProjectId: process.env.PAYMOS_PROJECT_ID, // prj_*
       webhookSecret: process.env.PAYMOS_WEBHOOK_SECRET, // whsec_*
       previousWebhookSecret: process.env.PAYMOS_WEBHOOK_PREVIOUS_SECRET, // optional rotation secret
+      resolveInvoice: async ({ session, input }) => {
+        const plan = PLANS[input.planId as keyof typeof PLANS];
+        if (!plan) {
+          throw new PaymosValidationError("Unknown planId.", { field: "planId" });
+        }
+        return {
+          amount: plan.amount,
+          currency: plan.currency,
+          external_order_id: `order_${session!.user.id}_${crypto.randomUUID()}`,
+          products: [{ title: plan.title, quantity: 1, unit_amount: plan.amount }],
+        };
+      },
       onInvoicePaid: async (event) => {
-        // Provision access or fulfill the order idempotently using event.event_id
+        // Verify event.data.order.amount and event.data.order.currency against your stored order
+        // before provisioning access idempotently using event.event_id
         console.log("Invoice settled:", event.data.invoice_id);
       },
       onEvent: async (event) => {
@@ -48,6 +65,8 @@ export const auth = betterAuth({
   ],
 });
 ```
+
+> **Server-side pricing (fail-closed):** `POST /paymos/invoices` rejects browser-supplied amounts with `403 open_amount_not_allowed` by default. Supply `resolveInvoice` so your server computes `amount`, `currency`, `external_order_id`, and `products` from your own catalog/order record, or set `allowOpenAmounts: true` explicitly for donations and open-amount payments.
 
 ### 2. Client Setup (`auth-client.ts`)
 
@@ -62,18 +81,9 @@ export const authClient = createAuthClient({
   plugins: [paymosClient()],
 });
 
-// Authenticated user creates an invoice (client_id is bound to session.user.id server-side)
+// Send only an opaque catalog/order identifier; the server resolves the price via resolveInvoice
 const { data: invoice, error } = await authClient.paymos.createInvoice({
-  amount: "49.99",
-  currency: "USD",
-  external_order_id: "order_2026_001",
-  products: [
-    {
-      title: "Pro Monthly",
-      quantity: 1,
-      unit_amount: "49.99",
-    },
-  ],
+  planId: "pro_monthly",
 });
 
 // Redirect the payer to the verified Paymos Hosted Checkout URL
@@ -88,7 +98,7 @@ All routes are mounted under your Better Auth `basePath` (default `/api/auth`):
 
 | Method & Path | Auth | Behavior |
 | --- | --- | --- |
-| `POST /paymos/invoices` | Better Auth `sessionMiddleware` (or custom `authorize`) | Validates the strict 8-field `CreateInvoiceRequest` allowlist (`project_id` `prj_*`, `amount`, `currency`, `external_order_id` rejecting `wgt_*`, optional `network`, `customer_fee_percent`, `client_id`, `products`), binds `client_id` to `session.user.id` unless explicitly allowed, rejects unknown fields, signs `POST /v1/invoices` via HMAC-SHA256, and verifies `payment_url`. |
+| `POST /paymos/invoices` | Better Auth `sessionMiddleware` (or custom `authorize`) | Fail-closed by default (`403 open_amount_not_allowed`) unless `resolveInvoice` computes the invoice server-side or `allowOpenAmounts: true` opts into browser-supplied amounts. Validates the strict 8-field `CreateInvoiceRequest` allowlist (`project_id` `prj_*`, `amount`, `currency`, `external_order_id` rejecting `wgt_*`, optional `network`, `customer_fee_percent`, `client_id`, `products`), binds `client_id` to `session.user.id` unless explicitly allowed, rejects unknown fields, signs `POST /v1/invoices` via HMAC-SHA256, and verifies `payment_url`. |
 | `GET /paymos/invoices/:id` | Better Auth `sessionMiddleware` (or custom `authorize`) | Fetches `GET /v1/invoices/{id}`, enforces fail-closed ownership (`order.client_id === expectedOwnerId`, rejecting foreign and unowned invoices unless `allowCrossUserInvoiceAccess: true` or `{ allowed: true, allowCrossUser: true }` from `authorize`), and validates `payment_url` strictly against `https://checkout.paymos.io/invoice/{id}` and `https://pay.paymos.io/i/{id}`. |
 | `POST /paymos/invoices/:id/cancel` | Better Auth `sessionMiddleware` (or custom `authorize`) | Validates `reason` (1–500 characters, rejecting unknown fields), enforces the same fail-closed invoice ownership check before upstream cancellation (unless `allowCrossUserInvoiceAccess: true` or `{ allowed: true, allowCrossUser: true }` from `authorize`), and sends `POST /v1/invoices/{id}/cancel` with `{"reason": "..."}`. |
 | `POST /paymos/webhook` | Public (HMAC-SHA256 verified) | Reads raw body bytes bounded `<= 1 MiB` (`1_048_576` bytes), verifies `X-Webhook-Signature` in constant time (`crypto.timingSafeEqual`) with dual-secret rotation and `0..86400s` replay tolerance, and dispatches typed event hooks. |
