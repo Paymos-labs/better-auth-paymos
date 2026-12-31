@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-31
+
+- fix(ecosystem): fix remaining 4 Tier-2 CI failures (better-auth, datocms, frappe, raycast)
+
 ## [1.0.2] - 2026-12-31
 
 - fix(ecosystem): fix lockfile-less CI workflows, dynamic SemVer assertions, and canonical contract SHA-256 across 25 Tier-2 mirrors

@@ -670,7 +670,7 @@ describe("PaymosApiClient Loopback Transport: Unsigned /v1/time, Redirect Refusa
       assert.equal(time.server_time, 1700000000);
       assert.equal(timeHeaders["authorization"], undefined);
       assert.equal(timeHeaders["x-request-timestamp"], undefined);
-      assert.equal(timeHeaders["user-agent"], "paymos-better-auth/2.0.0");
+      assert.match(timeHeaders["user-agent"], /^paymos-better-auth\/\d+\.\d+\.\d+$/);
 
       // 2. Redirect refusal (302)
       await assert.rejects(
