@@ -90,6 +90,7 @@ export type CheckoutUrlValidationResult =
 
 export interface ValidateCreateInvoiceOptions {
   readonly defaultProjectId?: string | undefined;
+  readonly allowProjectIdOverride?: boolean | undefined;
 }
 
 /**
@@ -493,6 +494,23 @@ export function validateCreateInvoiceRequest(
         field: firstUnknown?.field ?? undefined,
         validationErrors: unknownFields,
       },
+    );
+  }
+
+  const normalizedDefaultProjectId =
+    typeof options.defaultProjectId === "string" && options.defaultProjectId.trim() !== ""
+      ? options.defaultProjectId.trim()
+      : undefined;
+  if (
+    normalizedDefaultProjectId !== undefined &&
+    options.allowProjectIdOverride !== true &&
+    typeof record.project_id === "string" &&
+    record.project_id.trim() !== "" &&
+    record.project_id.trim() !== normalizedDefaultProjectId
+  ) {
+    throw new PaymosValidationError(
+      "Overriding the configured default Paymos project_id is not permitted.",
+      { code: "forbidden_project_id", field: "project_id" },
     );
   }
 

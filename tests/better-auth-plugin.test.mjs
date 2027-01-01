@@ -13,6 +13,7 @@ import {
   PaymosValidationError,
   PROBLEM_JSON_HEADERS,
   signPaymosRequest,
+  validateCreateInvoiceRequest,
 } from "../dist/index.js";
 
 function extractCookiePair(response) {
@@ -1252,5 +1253,206 @@ describe("Better Auth v1.x Real Runtime Integration (@paymos/better-auth)", () =
     const okGeneric = await postWebhook({ invoice_id: "inv_ok_2", is_test: false }, genericWhsec);
     assert.equal(okGeneric.status, 200);
     assert.deepEqual(hookCalls, ["onInvoicePaid", "onEvent", "onInvoicePaid", "onEvent"]);
+  });
+
+  it("locks defaultProjectId with HTTP 403 forbidden_project_id under allowOpenAmounts unless allowProjectIdOverride is true", async () => {
+    // Direct validator lock check
+    assert.throws(
+      () =>
+        validateCreateInvoiceRequest(
+          {
+            project_id: "prj_attacker",
+            amount: "10.00",
+            currency: "USD",
+            external_order_id: "ord_val_lock",
+          },
+          { defaultProjectId: "prj_store" },
+        ),
+      (err) => err instanceof PaymosValidationError && err.code === "forbidden_project_id",
+    );
+    const allowedDirect = validateCreateInvoiceRequest(
+      {
+        project_id: "prj_other",
+        amount: "10.00",
+        currency: "USD",
+        external_order_id: "ord_val_override",
+      },
+      { defaultProjectId: "prj_store", allowProjectIdOverride: true },
+    );
+    assert.equal(allowedDirect.project_id, "prj_other");
+
+    const apiKey = "pk_test_proj_lock";
+    const apiSecret = "sk_test_proj_lock";
+    const mockPaymos = createMockPaymosServer({ apiKey, apiSecret });
+    await new Promise((resolve) => mockPaymos.server.listen(0, "127.0.0.1", resolve));
+    const paymosAddr = mockPaymos.server.address();
+    assert.ok(paymosAddr && typeof paymosAddr === "object");
+
+    const lockedDb = { user: [], session: [], account: [], verification: [] };
+    let lockedAuth;
+    const lockedServer = http.createServer((req, res) => toNodeHandler(lockedAuth)(req, res));
+    await new Promise((resolve) => lockedServer.listen(0, "127.0.0.1", resolve));
+    const lockedAddr = lockedServer.address();
+    assert.ok(lockedAddr && typeof lockedAddr === "object");
+    const lockedBaseUrl = `http://127.0.0.1:${lockedAddr.port}`;
+
+    lockedAuth = betterAuth({
+      baseURL: lockedBaseUrl,
+      secret: "test_better_auth_secret_for_project_id_lock_32chars_min",
+      database: memoryAdapter(lockedDb),
+      emailAndPassword: { enabled: true },
+      trustedOrigins: [lockedBaseUrl],
+      plugins: [
+        paymos({
+          apiKey,
+          apiSecret,
+          defaultProjectId: "prj_store",
+          allowOpenAmounts: true,
+          baseUrl: `http://127.0.0.1:${paymosAddr.port}`,
+          allowLoopbackHttp: true,
+        }),
+      ],
+    });
+
+    const overrideDb = { user: [], session: [], account: [], verification: [] };
+    let overrideAuth;
+    const overrideServer = http.createServer((req, res) => toNodeHandler(overrideAuth)(req, res));
+    await new Promise((resolve) => overrideServer.listen(0, "127.0.0.1", resolve));
+    const overrideAddr = overrideServer.address();
+    assert.ok(overrideAddr && typeof overrideAddr === "object");
+    const overrideBaseUrl = `http://127.0.0.1:${overrideAddr.port}`;
+
+    overrideAuth = betterAuth({
+      baseURL: overrideBaseUrl,
+      secret: "test_better_auth_secret_for_project_id_override_32chars",
+      database: memoryAdapter(overrideDb),
+      emailAndPassword: { enabled: true },
+      trustedOrigins: [overrideBaseUrl],
+      plugins: [
+        paymos({
+          apiKey,
+          apiSecret,
+          defaultProjectId: "prj_store",
+          allowProjectIdOverride: true,
+          allowOpenAmounts: true,
+          baseUrl: `http://127.0.0.1:${paymosAddr.port}`,
+          allowLoopbackHttp: true,
+        }),
+      ],
+    });
+
+    try {
+      const signUpLocked = await fetch(`${lockedBaseUrl}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: lockedBaseUrl },
+        body: JSON.stringify({
+          email: "locked@example.com",
+          password: "Password123!Strong",
+          name: "Locked User",
+        }),
+      });
+      assert.equal(signUpLocked.status, 200);
+      const lockedCookie = extractCookiePair(signUpLocked);
+
+      // 1. Mismatched project_id (including trimmed & malformed non-matching values) MUST return HTTP 403 (never 400)
+      for (const badProjectId of ["prj_attacker", "  prj_attacker  ", "not_a_prj_id"]) {
+        const res = await fetch(`${lockedBaseUrl}/api/auth/paymos/invoices`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: lockedCookie,
+            Origin: lockedBaseUrl,
+          },
+          body: JSON.stringify({
+            project_id: badProjectId,
+            amount: "15.00",
+            currency: "USD",
+            external_order_id: "ord_proj_tamper",
+          }),
+        });
+        assert.equal(res.status, 403);
+        assert.equal(res.headers.get("content-type"), "application/problem+json; charset=utf-8");
+        assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(res.headers.get("cache-control"), "no-store");
+        const problem = await res.json();
+        assert.equal(problem.code, "forbidden_project_id");
+        assert.equal(problem.title, "Forbidden");
+        assert.equal(problem.type, "https://paymos.io/docs/errors/codes#forbidden_project_id");
+        assert.equal(problem.field, "project_id");
+      }
+      assert.equal(mockPaymos.capturedRequests.length, 0);
+
+      // 2. Exact match with defaultProjectId is allowed (201)
+      const matchingRes = await fetch(`${lockedBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: lockedCookie,
+          Origin: lockedBaseUrl,
+        },
+        body: JSON.stringify({
+          project_id: "prj_store",
+          amount: "15.00",
+          currency: "USD",
+          external_order_id: "ord_proj_match",
+        }),
+      });
+      assert.equal(matchingRes.status, 201);
+      const matchingInvoice = await matchingRes.json();
+      assert.equal(matchingInvoice.project_id, "prj_store");
+
+      // 3. Omitting project_id uses defaultProjectId (201)
+      const omittedRes = await fetch(`${lockedBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: lockedCookie,
+          Origin: lockedBaseUrl,
+        },
+        body: JSON.stringify({
+          amount: "20.00",
+          currency: "USD",
+          external_order_id: "ord_proj_omitted",
+        }),
+      });
+      assert.equal(omittedRes.status, 201);
+      const omittedInvoice = await omittedRes.json();
+      assert.equal(omittedInvoice.project_id, "prj_store");
+
+      // 4. Explicit allowProjectIdOverride: true permits overriding defaultProjectId (201)
+      const signUpOverride = await fetch(`${overrideBaseUrl}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: overrideBaseUrl },
+        body: JSON.stringify({
+          email: "override@example.com",
+          password: "Password123!Strong",
+          name: "Override User",
+        }),
+      });
+      assert.equal(signUpOverride.status, 200);
+      const overrideCookie = extractCookiePair(signUpOverride);
+
+      const overrideRes = await fetch(`${overrideBaseUrl}/api/auth/paymos/invoices`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: overrideCookie,
+          Origin: overrideBaseUrl,
+        },
+        body: JSON.stringify({
+          project_id: "prj_other_tenant",
+          amount: "25.00",
+          currency: "USD",
+          external_order_id: "ord_proj_override",
+        }),
+      });
+      assert.equal(overrideRes.status, 201);
+      const overrideInvoice = await overrideRes.json();
+      assert.equal(overrideInvoice.project_id, "prj_other_tenant");
+    } finally {
+      await new Promise((resolve) => lockedServer.close(resolve));
+      await new Promise((resolve) => overrideServer.close(resolve));
+      await new Promise((resolve) => mockPaymos.server.close(resolve));
+    }
   });
 });

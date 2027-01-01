@@ -64,6 +64,11 @@ export interface PaymosPluginOptions {
   readonly client?: PaymosApiClient | undefined;
   /** Optional default `prj_*` project ID used when `project_id` is omitted on `POST /paymos/invoices`. */
   readonly defaultProjectId?: string | undefined;
+  /**
+   * When `false` (default) and `defaultProjectId` is configured, `POST /paymos/invoices`
+   * rejects any caller-supplied `project_id` that does not match `defaultProjectId` with HTTP 403 (`forbidden_project_id`).
+   */
+  readonly allowProjectIdOverride?: boolean | undefined;
   /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
   readonly environment?: string | undefined;
   /** Primary Paymos `whsec_*` webhook signing secret (or array of up to 8 active secrets). */
@@ -467,6 +472,17 @@ function assertUpstreamCheckoutUrl(rawUrl: unknown, expectedInvoiceId?: string):
 function mapErrorToProblemResponse(thrown: unknown): Response {
   if (thrown instanceof PaymosValidationError) {
     const safeCode = thrown.code || "validation_failed";
+    if (safeCode === "forbidden_project_id") {
+      return buildStaticProblemResponse(
+        403,
+        "forbidden_project_id",
+        "Forbidden",
+        "Overriding the configured default Paymos project_id is not permitted.",
+        {
+          field: thrown.field ?? "project_id",
+        },
+      );
+    }
     return buildStaticProblemResponse(
       400,
       safeCode,
@@ -797,6 +813,29 @@ async function resolveSessionSafe(
   return null;
 }
 
+function isForbiddenProjectIdOverride(
+  rawInput: unknown,
+  defaultProjectId: string | undefined,
+  allowProjectIdOverride: boolean | undefined,
+): boolean {
+  if (
+    typeof defaultProjectId !== "string" ||
+    defaultProjectId.trim() === "" ||
+    allowProjectIdOverride === true
+  ) {
+    return false;
+  }
+  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    return false;
+  }
+  const rawProjectId = (rawInput as Record<string, unknown>).project_id;
+  if (typeof rawProjectId !== "string") {
+    return false;
+  }
+  const trimmed = rawProjectId.trim();
+  return trimmed !== "" && trimmed !== defaultProjectId.trim();
+}
+
 /**
  * Shared fail-closed invoice ownership guard for `GET /paymos/invoices/:id` and
  * `POST /paymos/invoices/:id/cancel`. Rejects missing/empty `order.client_id` and
@@ -1112,14 +1151,46 @@ export function paymos(options: PaymosPluginOptions): BetterAuthPlugin {
             "Unable to resolve invoice for this request.",
           );
         }
+        if (
+          isForbiddenProjectIdOverride(
+            resolvedInput,
+            defaultProjectId,
+            options.allowProjectIdOverride,
+          )
+        ) {
+          return buildStaticProblemResponse(
+            403,
+            "forbidden_project_id",
+            "Forbidden",
+            "Overriding the configured default Paymos project_id is not permitted.",
+            { field: "project_id" },
+          );
+        }
         try {
-          validated = validateCreateInvoiceRequest(resolvedInput, { defaultProjectId });
+          validated = validateCreateInvoiceRequest(resolvedInput, {
+            defaultProjectId,
+            allowProjectIdOverride: options.allowProjectIdOverride,
+          });
         } catch (err) {
           return mapErrorToProblemResponse(err);
         }
       } else if (options.allowOpenAmounts === true) {
+        if (
+          isForbiddenProjectIdOverride(rawInput, defaultProjectId, options.allowProjectIdOverride)
+        ) {
+          return buildStaticProblemResponse(
+            403,
+            "forbidden_project_id",
+            "Forbidden",
+            "Overriding the configured default Paymos project_id is not permitted.",
+            { field: "project_id" },
+          );
+        }
         try {
-          validated = validateCreateInvoiceRequest(rawInput, { defaultProjectId });
+          validated = validateCreateInvoiceRequest(rawInput, {
+            defaultProjectId,
+            allowProjectIdOverride: options.allowProjectIdOverride,
+          });
         } catch (err) {
           return mapErrorToProblemResponse(err);
         }

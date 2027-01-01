@@ -1,6 +1,6 @@
 {
   "name": "@paymos/better-auth",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Zero-runtime-dependency Better Auth plugin for Paymos custodial crypto payments (USDT, USDC, USD1, DAI, and gold-backed XAUT) with authenticated invoice endpoints, constant-time X-Webhook-Signature verification, RFC 9457 ProblemDetails, and typed client plugin.",
   "type": "module",
   "license": "MIT",
